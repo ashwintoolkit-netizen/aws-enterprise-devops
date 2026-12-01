@@ -1,0 +1,19 @@
+name: GitHub Identity Check
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+
+permissions: {}
+
+jobs:
+  identity:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Display repository identifiers
+        run: |
+          echo "Repository: $GITHUB_REPOSITORY"
+          echo "Repository ID: ${{ github.repository_id }}"
+          echo "Owner ID: ${{ github.repository_owner_id }}"
