@@ -14,6 +14,7 @@ env:
   AWS_REGION: ap-southeast-2
   ECR_REPOSITORY: aws-enterprise-devops/employee-management
   EC2_INSTANCE_ID: i-038c1f1d3aa4d6ca7
+  ECR_REGISTRY: 025579404839.dkr.ecr.ap-southeast-2.amazonaws.com
 
 jobs:
   build-and-deploy:
@@ -30,52 +31,115 @@ jobs:
           aws-region: ${{ env.AWS_REGION }}
 
       - name: Login to Amazon ECR
-        id: login-ecr
         uses: aws-actions/amazon-ecr-login@v2
 
       - name: Build Docker image
         run: |
           docker build \
-            -t ${{ steps.login-ecr.outputs.registry }}/${{ env.ECR_REPOSITORY }}:${GITHUB_SHA} .
+            -t "$ECR_REGISTRY/$ECR_REPOSITORY:$GITHUB_SHA" .
 
       - name: Push Docker image to ECR
         run: |
-          docker push \
-            ${{ steps.login-ecr.outputs.registry }}/${{ env.ECR_REPOSITORY }}:${GITHUB_SHA}
+          docker push "$ECR_REGISTRY/$ECR_REPOSITORY:$GITHUB_SHA"
 
-      - name: Deploy application to EC2 using SSM
+      - name: Deploy with automatic rollback
         env:
-          IMAGE_URI: ${{ steps.login-ecr.outputs.registry }}/${{ env.ECR_REPOSITORY }}:${{ github.sha }}
+          IMAGE_URI: ${{ env.ECR_REGISTRY }}/${{ env.ECR_REPOSITORY }}:${{ github.sha }}
         run: |
-          REMOTE_SCRIPT=$(cat <<SCRIPT
-          set -e
+          cat > /tmp/deploy.sh <<'REMOTE'
+          set -Eeuo pipefail
 
-          aws ecr get-login-password --region ${AWS_REGION} | docker login --username AWS --password-stdin 025579404839.dkr.ecr.ap-southeast-2.amazonaws.com
+          APP=employee-api
+          OLD=employee-api-rollback
 
-          docker pull ${IMAGE_URI}
+          cleanup() {
+            docker logout "$ECR_REGISTRY" >/dev/null 2>&1 || true
+          }
+          trap cleanup EXIT
 
-          docker rm -f employee-api || true
+          echo "Authenticating with ECR..."
+          aws ecr get-login-password --region "$AWS_REGION" |
+            docker login --username AWS --password-stdin "$ECR_REGISTRY"
 
-          docker run -d \
-            --name employee-api \
+          echo "Pulling new image..."
+          docker pull "$IMAGE_URI"
+
+          OLD_IMAGE=""
+          OLD_WAS_RUNNING=false
+
+          if docker container inspect "$APP" >/dev/null 2>&1; then
+            OLD_IMAGE=$(docker inspect --format '{{.Config.Image}}' "$APP")
+            if [ "$(docker inspect --format '{{.State.Running}}' "$APP")" = "true" ]; then
+              OLD_WAS_RUNNING=true
+            fi
+          fi
+
+          if docker container inspect "$OLD" >/dev/null 2>&1; then
+            echo "A previous rollback container already exists. Refusing deployment."
+            exit 1
+          fi
+
+          if [ "$OLD_WAS_RUNNING" = "true" ]; then
+            echo "Preserving current container..."
+            docker rename "$APP" "$OLD"
+            docker stop "$OLD"
+          elif [ -n "$OLD_IMAGE" ]; then
+            echo "Existing container is not running; preserving its image."
+            docker rm "$APP"
+          fi
+
+          rollback() {
+            echo "New deployment failed. Starting rollback..."
+
+            docker rm -f "$APP" >/dev/null 2>&1 || true
+
+            if [ "$OLD_WAS_RUNNING" = "true" ]; then
+              docker rename "$OLD" "$APP"
+              docker start "$APP"
+              echo "Previous container restored."
+            elif [ -n "$OLD_IMAGE" ]; then
+              docker run -d \
+                --name "$APP" \
+                --restart unless-stopped \
+                -p 8080:8080 \
+                "$OLD_IMAGE"
+              echo "Previous image restored."
+            else
+              echo "No previous deployment was available to restore."
+            fi
+          }
+
+          echo "Starting new application..."
+          if ! docker run -d \
+            --name "$APP" \
             --restart unless-stopped \
             -p 8080:8080 \
-            ${IMAGE_URI}
+            "$IMAGE_URI"; then
+            rollback
+            exit 1
+          fi
 
-          for i in \$(seq 1 12); do
+          echo "Checking application health..."
+          for i in $(seq 1 12); do
             if curl -fsS http://localhost:8080/api/health; then
-              echo "Deployment and health check successful"
+              echo "Deployment successful."
+              docker rm "$OLD" >/dev/null 2>&1 || true
               exit 0
             fi
             sleep 5
           done
 
-          docker logs --tail 50 employee-api
+          docker logs --tail 50 "$APP" || true
+          rollback
           exit 1
-          SCRIPT
-          )
+          REMOTE
 
-          PARAMETERS=$(jq -n --arg cmd "$REMOTE_SCRIPT" '{commands: [$cmd]}')
+          REMOTE_SCRIPT=$(printf 'export AWS_REGION=%q\nexport ECR_REGISTRY=%q\nexport IMAGE_URI=%q\n%s' \
+           "$AWS_REGION" "$ECR_REGISTRY" "$IMAGE_URI" "$(cat /tmp/deploy.sh)")
+
+          PARAMETERS=$(jq -n \
+            --arg cmd "$REMOTE_SCRIPT" \
+            '{commands: [$cmd]}')
 
           COMMAND_ID=$(aws ssm send-command \
             --region "$AWS_REGION" \
@@ -119,5 +183,5 @@ jobs:
             sleep 5
           done
 
-          echo "Deployment timed out waiting for SSM"
+          echo "Deployment timed out waiting for SSM."
           exit 1
